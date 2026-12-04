@@ -8,9 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/internal/inbound"
+	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/peer"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -336,4 +340,37 @@ func TestPeerLifecycleSimultaneousReady(t *testing.T) {
 	t.Logf("peerAdd emitted in %d/%d iterations "+
 		"(both outcomes are valid per documented behavior)",
 		addEmitted, iterations)
+}
+
+func TestTransactionInventory(t *testing.T) {
+	msg := wire.NewMsgTx(2)
+	msg.AddTxIn(&wire.TxIn{Witness: wire.TxWitness{[]byte{1}}})
+	tx := btcutil.NewTx(msg)
+	for _, tc := range []struct {
+		wtx  bool
+		typ  wire.InvType
+		hash *chainhash.Hash
+	}{
+		{false, wire.InvTypeTx, tx.Hash()},
+		{true, wire.InvTypeWTx, tx.WitnessHash()},
+	} {
+		iv := transactionInventory(tx, tc.wtx)
+		if iv.Type != tc.typ || iv.Hash != *tc.hash {
+			t.Fatalf("unexpected inventory: %v", iv)
+		}
+	}
+}
+
+func TestPushInventoryUnknownWTx(t *testing.T) {
+	s := &server{txMemPool: mempool.New(&mempool.Config{})}
+	done := make(chan struct{}, 1)
+	iv := wire.NewInvVect(wire.InvTypeWTx, &chainhash.Hash{1})
+	if err := s.pushInventory(nil, iv, done); err == nil {
+		t.Fatal("expected an error for an unknown wtxid")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("missing completion signal")
+	}
 }

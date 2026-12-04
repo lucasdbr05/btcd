@@ -678,7 +678,7 @@ func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
 		// or only the transactions that match the filter when there is
 		// one.
 		if !sp.filter.IsLoaded() || sp.filter.MatchTxAndUpdate(txDesc.Tx) {
-			iv := wire.NewInvVect(wire.InvTypeTx, txDesc.Tx.Hash())
+			iv := transactionInventory(txDesc.Tx, sp.WantsWTxIdRelay())
 			invMsg.AddInvVect(iv)
 			if len(invMsg.InvList)+1 > wire.MaxInvPerMsg {
 				break
@@ -707,7 +707,7 @@ func (sp *serverPeer) OnTx(_ *peer.Peer, msg *wire.MsgTx) {
 	// Convert the raw MsgTx to a btcutil.Tx which provides some convenience
 	// methods and things such as hash caching.
 	tx := btcutil.NewTx(msg)
-	iv := wire.NewInvVect(wire.InvTypeTx, tx.Hash())
+	iv := transactionInventory(tx, sp.WantsWTxIdRelay())
 	sp.AddKnownInventory(iv)
 
 	// Queue the transaction up to be handled by the sync manager and
@@ -759,7 +759,7 @@ func (sp *serverPeer) OnInv(_ *peer.Peer, msg *wire.MsgInv) {
 
 	newInv := wire.NewMsgInvSizeHint(uint(len(msg.InvList)))
 	for _, invVect := range msg.InvList {
-		if invVect.Type == wire.InvTypeTx {
+		if invVect.Type == wire.InvTypeTx || invVect.Type == wire.InvTypeWTx {
 			peerLog.Tracef("Ignoring tx %v in inv from %v -- "+
 				"blocksonly enabled", invVect.Hash, sp)
 			if sp.ProtocolVersion() >= wire.BIP0037Version {
@@ -892,6 +892,9 @@ func (s *server) pushInventory(sp *serverPeer, iv *wire.InvVect,
 	doneChan chan<- struct{}) error {
 
 	switch iv.Type {
+	case wire.InvTypeWTx:
+		return s.pushTxMsgByWitnessHash(sp, &iv.Hash, doneChan)
+
 	case wire.InvTypeWitnessTx:
 		return s.pushTxMsg(sp, &iv.Hash, doneChan, wire.WitnessEncoding)
 
@@ -1588,7 +1591,7 @@ func (sp *serverPeer) OnNotFound(p *peer.Peer, msg *wire.MsgNotFound) {
 			numBlocks++
 		case wire.InvTypeTx:
 			numTxns++
-		case wire.InvTypeWitnessTx:
+		case wire.InvTypeWitnessTx, wire.InvTypeWTx:
 			numTxns++
 		default:
 			peerLog.Debugf("Invalid inv type '%d' in notfound message from %s",
@@ -1655,6 +1658,14 @@ func (s *server) RemoveRebroadcastInventory(iv *wire.InvVect) {
 	s.modifyRebroadcastInv <- broadcastInventoryDel(iv)
 }
 
+// transactionInventory selects the identifier negotiated for transaction relay.
+func transactionInventory(tx *btcutil.Tx, wtxidRelay bool) *wire.InvVect {
+	if wtxidRelay {
+		return wire.NewInvVect(wire.InvTypeWTx, tx.WitnessHash())
+	}
+	return wire.NewInvVect(wire.InvTypeTx, tx.Hash())
+}
+
 // relayTransactions generates and relays inventory vectors for all of the
 // passed transactions to all connected peers.
 func (s *server) relayTransactions(txns []*mempool.TxDesc) {
@@ -1713,6 +1724,22 @@ func (s *server) pushTxMsg(sp *serverPeer, hash *chainhash.Hash,
 
 	sp.QueueMessageWithEncoding(tx.MsgTx(), doneChan, encoding)
 
+	return nil
+}
+
+// pushTxMsgByWitnessHash sends the transaction identified by its wtxid,
+// including its witness data.
+func (s *server) pushTxMsgByWitnessHash(sp *serverPeer, hash *chainhash.Hash,
+	doneChan chan<- struct{}) error {
+
+	tx, err := s.txMemPool.FetchTransactionByWitnessHash(hash)
+	if err != nil {
+		if doneChan != nil {
+			doneChan <- struct{}{}
+		}
+		return err
+	}
+	sp.QueueMessageWithEncoding(tx.MsgTx(), doneChan, wire.WitnessEncoding)
 	return nil
 }
 
@@ -2049,6 +2076,7 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 // known to have it.  It is invoked from the peerHandler goroutine.
 func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 	state.forAllPeers(func(sp *serverPeer) {
+		invVect := msg.invVect
 		if !sp.Connected() {
 			return
 		}
@@ -2104,10 +2132,15 @@ func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 			}
 		}
 
+		if msg.invVect.Type == wire.InvTypeTx {
+			txD := msg.data.(*mempool.TxDesc)
+			invVect = transactionInventory(txD.Tx, sp.WantsWTxIdRelay())
+		}
+
 		// Queue the inventory to be relayed with the next batch.
 		// It will be ignored if the peer is already known to
 		// have the inventory.
-		sp.QueueInventory(msg.invVect)
+		sp.QueueInventory(invVect)
 	})
 }
 
