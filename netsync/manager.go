@@ -143,12 +143,23 @@ type headerNode struct {
 	hash   *chainhash.Hash
 }
 
+// txRequestKey distinguishes txids from wtxids, including when their bytes
+// happen to be equal (as with transactions without witness data).
+type txRequestKey struct {
+	hash  chainhash.Hash
+	wtxid bool
+}
+
+func transactionRequestKey(iv *wire.InvVect) txRequestKey {
+	return txRequestKey{hash: iv.Hash, wtxid: iv.Type == wire.InvTypeWTx}
+}
+
 // peerSyncState stores additional information that the SyncManager tracks
 // about a peer.
 type peerSyncState struct {
 	syncCandidate   bool
 	requestQueue    []*wire.InvVect
-	requestedTxns   map[chainhash.Hash]struct{}
+	requestedTxns   map[txRequestKey]struct{}
 	requestedBlocks map[chainhash.Hash]struct{}
 }
 
@@ -190,7 +201,7 @@ type SyncManager struct {
 
 	// These fields should only be accessed from the blockHandler thread
 	rejectedTxns     map[chainhash.Hash]struct{}
-	requestedTxns    map[chainhash.Hash]struct{}
+	requestedTxns    map[txRequestKey]*peerSyncState
 	requestedBlocks  map[chainhash.Hash]struct{}
 	syncPeer         *peerpkg.Peer
 	peerStates       map[*peerpkg.Peer]*peerSyncState
@@ -435,7 +446,7 @@ func (sm *SyncManager) handleNewPeerMsg(peer *peerpkg.Peer) {
 	isSyncCandidate := sm.isSyncCandidate(peer)
 	sm.peerStates[peer] = &peerSyncState{
 		syncCandidate:   isSyncCandidate,
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
+		requestedTxns:   make(map[txRequestKey]struct{}),
 		requestedBlocks: make(map[chainhash.Hash]struct{}),
 	}
 
@@ -529,8 +540,8 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
 	// Remove requested transactions from the global map so that they will
 	// be fetched from elsewhere next time we get an inv.
-	for txHash := range state.requestedTxns {
-		delete(sm.requestedTxns, txHash)
+	for key := range state.requestedTxns {
+		sm.removeTxRequest(state, key)
 	}
 
 	// Remove requested blocks from the global map so that they will be
@@ -539,6 +550,31 @@ func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
 	// and request them now to speed things up a little.
 	for blockHash := range state.requestedBlocks {
 		delete(sm.requestedBlocks, blockHash)
+	}
+}
+
+// addTxRequest records one owner per identifier and keeps the global and
+// per-peer maps consistent when the bounded request cache evicts an entry.
+func (sm *SyncManager) addTxRequest(state *peerSyncState, key txRequestKey) bool {
+	if _, exists := sm.requestedTxns[key]; exists {
+		return false
+	}
+	if len(sm.requestedTxns) >= maxRequestedTxns {
+		for oldKey, owner := range sm.requestedTxns {
+			sm.removeTxRequest(owner, oldKey)
+			break
+		}
+	}
+	sm.requestedTxns[key] = state
+	state.requestedTxns[key] = struct{}{}
+	return true
+}
+
+// removeTxRequest only removes a global request if it belongs to state.
+func (sm *SyncManager) removeTxRequest(state *peerSyncState, key txRequestKey) {
+	delete(state.requestedTxns, key)
+	if sm.requestedTxns[key] == state {
+		delete(sm.requestedTxns, key)
 	}
 }
 
@@ -577,13 +613,16 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	// to disconnect peers for sending unsolicited transactions to provide
 	// interoperability.
 	txHash := tmsg.tx.Hash()
+	witnessHash := tmsg.tx.WitnessHash()
+	// A response only satisfies requests assigned to this peer.  Unsolicited
+	// transactions must not clear another peer's pending request.
+	sm.removeTxRequest(state, txRequestKey{hash: *txHash})
+	sm.removeTxRequest(state, txRequestKey{hash: *witnessHash, wtxid: true})
 
-	// Ignore transactions that we have already rejected.  Do not
-	// send a reject message here because if the transaction was already
-	// rejected, the transaction was unsolicited.
-	if _, exists = sm.rejectedTxns[*txHash]; exists {
-		log.Debugf("Ignoring unsolicited previously rejected "+
-			"transaction %v from %s", txHash, peer)
+	// A witness variant can be invalid while another with the same txid is
+	// valid.  Only skip a transaction if this exact wtxid was rejected.
+	if _, exists = sm.rejectedTxns[*witnessHash]; exists {
+		log.Debugf("Ignoring previously rejected transaction %v from %s", witnessHash, peer)
 		return
 	}
 
@@ -592,17 +631,10 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	acceptedTxs, err := sm.txMemPool.ProcessTransaction(tmsg.tx,
 		true, true, mempool.Tag(peer.ID()))
 
-	// Remove transaction from request maps. Either the mempool/chain
-	// already knows about it and as such we shouldn't have any more
-	// instances of trying to fetch it, or we failed to insert and thus
-	// we'll retry next time we get an inv.
-	delete(state.requestedTxns, *txHash)
-	delete(sm.requestedTxns, *txHash)
-
 	if err != nil {
 		// Do not request this transaction again until a new block
 		// has been processed.
-		limitAdd(sm.rejectedTxns, *txHash, maxRejectedTxns)
+		limitAdd(sm.rejectedTxns, *witnessHash, maxRejectedTxns)
 
 		// When the error is a rule error, it means the transaction was
 		// simply rejected as opposed to something actually going wrong,
@@ -1030,13 +1062,12 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 				delete(sm.requestedBlocks, inv.Hash)
 			}
 
+		case wire.InvTypeWTx:
+			fallthrough
 		case wire.InvTypeWitnessTx:
 			fallthrough
 		case wire.InvTypeTx:
-			if _, exists := state.requestedTxns[inv.Hash]; exists {
-				delete(state.requestedTxns, inv.Hash)
-				delete(sm.requestedTxns, inv.Hash)
-			}
+			sm.removeTxRequest(state, transactionRequestKey(inv))
 		}
 	}
 }
@@ -1054,6 +1085,9 @@ func (sm *SyncManager) haveInventory(invVect *wire.InvVect) (bool, error) {
 		// Ask chain if the block is known to it in any form (main
 		// chain, side chain, or orphan).
 		return sm.chain.HaveBlock(&invVect.Hash)
+
+	case wire.InvTypeWTx:
+		return sm.txMemPool.HaveTransactionByWitnessHash(&invVect.Hash), nil
 
 	case wire.InvTypeWitnessTx:
 		fallthrough
@@ -1147,6 +1181,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		switch iv.Type {
 		case wire.InvTypeBlock:
 		case wire.InvTypeTx:
+		case wire.InvTypeWTx:
 		case wire.InvTypeWitnessBlock:
 		case wire.InvTypeWitnessTx:
 		default:
@@ -1171,9 +1206,8 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			continue
 		}
 		if !haveInv {
-			if iv.Type == wire.InvTypeTx {
-				// Skip the transaction if it has already been
-				// rejected.
+			if iv.Type == wire.InvTypeWTx {
+				// Only an exact wtxid identifies a rejected witness variant.
 				if _, exists := sm.rejectedTxns[iv.Hash]; exists {
 					continue
 				}
@@ -1261,18 +1295,18 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 				numRequested++
 			}
 
+		case wire.InvTypeWTx:
+			fallthrough
 		case wire.InvTypeWitnessTx:
 			fallthrough
 		case wire.InvTypeTx:
 			// Request the transaction if there is not already a
 			// pending request.
-			if _, exists := sm.requestedTxns[iv.Hash]; !exists {
-				limitAdd(sm.requestedTxns, iv.Hash, maxRequestedTxns)
-				limitAdd(state.requestedTxns, iv.Hash, maxRequestedTxns)
+			if sm.addTxRequest(state, transactionRequestKey(iv)) {
 
 				// If the peer is capable, request the txn
 				// including all witness data.
-				if peer.IsWitnessEnabled() {
+				if peer.IsWitnessEnabled() && iv.Type != wire.InvTypeWTx {
 					iv.Type = wire.InvTypeWitnessTx
 				}
 
@@ -1627,7 +1661,7 @@ func New(config *Config) (*SyncManager, error) {
 		txMemPool:       config.TxMemPool,
 		chainParams:     config.ChainParams,
 		rejectedTxns:    make(map[chainhash.Hash]struct{}),
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
+		requestedTxns:   make(map[txRequestKey]*peerSyncState),
 		requestedBlocks: make(map[chainhash.Hash]struct{}),
 		peerStates:      make(map[*peerpkg.Peer]*peerSyncState),
 		progressLogger:  newBlockProgressLogger("Processed", log),

@@ -276,7 +276,7 @@ func TestFetchHigherPeers(t *testing.T) {
 			peer.UpdateLastBlockHeight(height)
 			sm.peerStates[peer] = &peerSyncState{
 				syncCandidate:   test.peerSyncCandidate[i],
-				requestedTxns:   make(map[chainhash.Hash]struct{}),
+				requestedTxns:   make(map[txRequestKey]struct{}),
 				requestedBlocks: make(map[chainhash.Hash]struct{}),
 			}
 		}
@@ -383,7 +383,7 @@ func TestBuildBlockRequestSkipsInflightBlocks(t *testing.T) {
 			syncPeer := peer.NewInboundPeer(&peer.Config{})
 			sm.syncPeer = syncPeer
 			syncPeerState := &peerSyncState{
-				requestedTxns:   make(map[chainhash.Hash]struct{}),
+				requestedTxns:   make(map[txRequestKey]struct{}),
 				requestedBlocks: make(map[chainhash.Hash]struct{}),
 			}
 			sm.peerStates[syncPeer] = syncPeerState
@@ -437,7 +437,7 @@ func TestIsInIBDMode(t *testing.T) {
 				peer.UpdateLastBlockHeight(900_000)
 				ps[peer] = &peerSyncState{
 					syncCandidate:   true,
-					requestedTxns:   make(map[chainhash.Hash]struct{}),
+					requestedTxns:   make(map[txRequestKey]struct{}),
 					requestedBlocks: make(map[chainhash.Hash]struct{}),
 				}
 				return ps
@@ -454,7 +454,7 @@ func TestIsInIBDMode(t *testing.T) {
 				peer.UpdateLastBlockHeight(0)
 				ps[peer] = &peerSyncState{
 					syncCandidate:   true,
-					requestedTxns:   make(map[chainhash.Hash]struct{}),
+					requestedTxns:   make(map[txRequestKey]struct{}),
 					requestedBlocks: make(map[chainhash.Hash]struct{}),
 				}
 				return ps
@@ -475,7 +475,7 @@ func TestIsInIBDMode(t *testing.T) {
 				peer.UpdateLastBlockHeight(900_000)
 				ps[peer] = &peerSyncState{
 					syncCandidate:   true,
-					requestedTxns:   make(map[chainhash.Hash]struct{}),
+					requestedTxns:   make(map[txRequestKey]struct{}),
 					requestedBlocks: make(map[chainhash.Hash]struct{}),
 				}
 				return ps
@@ -498,7 +498,7 @@ func TestIsInIBDMode(t *testing.T) {
 				peer.UpdateLastBlockHeight(0)
 				ps[peer] = &peerSyncState{
 					syncCandidate:   true,
-					requestedTxns:   make(map[chainhash.Hash]struct{}),
+					requestedTxns:   make(map[txRequestKey]struct{}),
 					requestedBlocks: make(map[chainhash.Hash]struct{}),
 				}
 				return ps
@@ -819,7 +819,7 @@ func newSyncCandidate(t *testing.T, sm *SyncManager,
 	p.UpdateLastBlockHeight(height)
 	sm.peerStates[p] = &peerSyncState{
 		syncCandidate:   true,
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
+		requestedTxns:   make(map[txRequestKey]struct{}),
 		requestedBlocks: make(map[chainhash.Hash]struct{}),
 	}
 	return p
@@ -1136,7 +1136,7 @@ func TestStartSyncBlockFallback(t *testing.T) {
 	syncPeer.UpdateLastBlockHeight(int32(numBlocks))
 	sm.peerStates[syncPeer] = &peerSyncState{
 		syncCandidate:   true,
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
+		requestedTxns:   make(map[txRequestKey]struct{}),
 		requestedBlocks: make(map[chainhash.Hash]struct{}),
 	}
 
@@ -1280,5 +1280,115 @@ func TestIsSyncCandidateRegtest(t *testing.T) {
 			got := sm.isSyncCandidate(p)
 			require.Equal(t, tc.want, got)
 		})
+	}
+}
+
+// TestWTxRejectionCache ensures a rejected witness variant doesn't suppress
+// another transaction with the same txid.
+func TestWTxRejectionCache(t *testing.T) {
+	p := peer.NewInboundPeer(&peer.Config{ChainParams: &chaincfg.SimNetParams})
+	state := &peerSyncState{requestedTxns: make(map[txRequestKey]struct{})}
+	sm := &SyncManager{
+		txMemPool:     mempool.New(&mempool.Config{IsDeploymentActive: func(uint32) (bool, error) { return true, nil }}),
+		peerStates:    map[*peer.Peer]*peerSyncState{p: state},
+		requestedTxns: make(map[txRequestKey]*peerSyncState),
+		rejectedTxns:  make(map[chainhash.Hash]struct{}),
+	}
+	makeVariant := func(w byte) *btcutil.Tx {
+		msg := wire.NewMsgTx(2)
+		msg.AddTxIn(&wire.TxIn{Witness: wire.TxWitness{[]byte{w}}})
+		return btcutil.NewTx(msg)
+	}
+	a, b := makeVariant(1), makeVariant(2)
+	require.Equal(t, *a.Hash(), *b.Hash())
+	require.NotEqual(t, *a.WitnessHash(), *b.WitnessHash())
+	sm.handleTxMsg(&txMsg{peer: p, tx: a})
+	require.Contains(t, sm.rejectedTxns, *a.WitnessHash())
+	require.NotContains(t, sm.rejectedTxns, *b.WitnessHash())
+
+	// The already rejected wtxid is not requested again, but the other
+	// variant is requested and processed independently.
+	inv := wire.NewMsgInv()
+	require.NoError(t, inv.AddInvVect(wire.NewInvVect(wire.InvTypeWTx, a.WitnessHash())))
+	require.NoError(t, inv.AddInvVect(wire.NewInvVect(wire.InvTypeWTx, b.WitnessHash())))
+	sm.handleInvMsg(&invMsg{peer: p, inv: inv})
+	require.NotContains(t, sm.requestedTxns, txRequestKey{hash: *a.WitnessHash(), wtxid: true})
+	require.Contains(t, sm.requestedTxns, txRequestKey{hash: *b.WitnessHash(), wtxid: true})
+	sm.handleTxMsg(&txMsg{peer: p, tx: b})
+	require.Contains(t, sm.rejectedTxns, *b.WitnessHash())
+	require.Empty(t, sm.requestedTxns)
+}
+
+// TestTransactionRequestOwnership exercises mixed identifiers, notfound,
+// unsolicited responses and disconnect cleanup.
+func TestTransactionRequestOwnership(t *testing.T) {
+	a := peer.NewInboundPeer(&peer.Config{ChainParams: &chaincfg.SimNetParams})
+	b := peer.NewInboundPeer(&peer.Config{ChainParams: &chaincfg.SimNetParams})
+	sa := &peerSyncState{requestedTxns: make(map[txRequestKey]struct{})}
+	sb := &peerSyncState{requestedTxns: make(map[txRequestKey]struct{})}
+	sm := &SyncManager{peerStates: map[*peer.Peer]*peerSyncState{a: sa, b: sb}, requestedTxns: make(map[txRequestKey]*peerSyncState)}
+	hash := chainhash.Hash{1}
+	txKey := txRequestKey{hash: hash}
+	wtxKey := txRequestKey{hash: hash, wtxid: true}
+	require.True(t, sm.addTxRequest(sa, txKey))
+	require.False(t, sm.addTxRequest(sb, txKey))
+	require.True(t, sm.addTxRequest(sb, wtxKey))
+
+	// A peer cannot cancel another peer's request, including via notfound.
+	nf := wire.NewMsgNotFound()
+	require.NoError(t, nf.AddInvVect(wire.NewInvVect(wire.InvTypeTx, &hash)))
+	sm.handleNotFoundMsg(&notFoundMsg{peer: b, notFound: nf})
+	require.Same(t, sa, sm.requestedTxns[txKey])
+	require.Same(t, sb, sm.requestedTxns[wtxKey])
+	sm.removeTxRequest(sb, txKey)
+	require.Same(t, sa, sm.requestedTxns[txKey])
+
+	// Witness and legacy inventory types both identify a txid in notfound.
+	nf = wire.NewMsgNotFound()
+	require.NoError(t, nf.AddInvVect(wire.NewInvVect(wire.InvTypeWitnessTx, &hash)))
+	sm.handleNotFoundMsg(&notFoundMsg{peer: a, notFound: nf})
+	require.NotContains(t, sm.requestedTxns, txKey)
+	require.Contains(t, sm.requestedTxns, wtxKey)
+	require.True(t, sm.addTxRequest(sa, txKey))
+	sm.clearRequestedState(sb)
+	require.NotContains(t, sm.requestedTxns, wtxKey)
+	require.Contains(t, sm.requestedTxns, txKey)
+	require.Empty(t, sb.requestedTxns)
+}
+
+// A transaction arriving unsolicited from one peer must not clear a pending
+// request assigned to another peer, even when the transaction is rejected.
+func TestUnsolicitedTxPreservesOtherPeerRequest(t *testing.T) {
+	a := peer.NewInboundPeer(&peer.Config{ChainParams: &chaincfg.SimNetParams})
+	b := peer.NewInboundPeer(&peer.Config{ChainParams: &chaincfg.SimNetParams})
+	sa := &peerSyncState{requestedTxns: make(map[txRequestKey]struct{})}
+	sb := &peerSyncState{requestedTxns: make(map[txRequestKey]struct{})}
+	msg := wire.NewMsgTx(2)
+	msg.AddTxIn(&wire.TxIn{Witness: wire.TxWitness{[]byte{1}}})
+	tx := btcutil.NewTx(msg)
+	key := txRequestKey{hash: *tx.WitnessHash(), wtxid: true}
+	sm := &SyncManager{
+		peerStates:    map[*peer.Peer]*peerSyncState{a: sa, b: sb},
+		requestedTxns: make(map[txRequestKey]*peerSyncState),
+		rejectedTxns:  map[chainhash.Hash]struct{}{*tx.WitnessHash(): {}},
+	}
+	require.True(t, sm.addTxRequest(sa, key))
+	sm.handleTxMsg(&txMsg{peer: b, tx: tx})
+	require.Same(t, sa, sm.requestedTxns[key])
+	require.Contains(t, sa.requestedTxns, key)
+}
+
+func TestTransactionRequestEviction(t *testing.T) {
+	sm := &SyncManager{requestedTxns: make(map[txRequestKey]*peerSyncState)}
+	state := &peerSyncState{requestedTxns: make(map[txRequestKey]struct{})}
+	for i := 0; i <= maxRequestedTxns; i++ {
+		var hash chainhash.Hash
+		hash[0], hash[1], hash[2] = byte(i), byte(i>>8), byte(i>>16)
+		require.True(t, sm.addTxRequest(state, txRequestKey{hash: hash}))
+	}
+	require.Len(t, sm.requestedTxns, maxRequestedTxns)
+	require.Len(t, state.requestedTxns, maxRequestedTxns)
+	for key := range state.requestedTxns {
+		require.Same(t, state, sm.requestedTxns[key])
 	}
 }
